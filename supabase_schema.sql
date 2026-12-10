@@ -20,3 +20,7 @@ CREATE TABLE IF NOT EXISTS public.tapo_logs (
 
 CREATE INDEX IF NOT EXISTS idx_tapo_logs_recorded_at
     ON public.tapo_logs (recorded_at DESC);
+
+GRANT ALL ON TABLE public.app_state TO service_role;
+GRANT ALL ON TABLE public.tapo_logs TO service_role;
+GRANT USAGE, SELECT ON SEQUENCE public.tapo_logs_id_seq TO service_role;
