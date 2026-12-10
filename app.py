@@ -116,7 +116,7 @@ async def set_bypass(payload: dict = Body(...)):
 async def update_config(payload: dict = Body(...)):
     """Met à jour les réglages (couleurs Tempo, plages horaires, prise, identifiants, ntfy)."""
     updates = {}
-    for key in ("provider", "email", "ntfy_topic", "pwa_url", "notify_on_switch", "notify_on_red", "smartthings_client_id"):
+    for key in ("provider", "webhook_on_url", "webhook_off_url", "email", "ntfy_topic", "pwa_url", "notify_on_switch", "notify_on_red", "smartthings_client_id"):
         if key in payload:
             updates[key] = payload[key]
     if payload.get("password"):

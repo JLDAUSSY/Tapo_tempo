@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import Dict, Any, List, Optional
 import logging
+import httpx
 
 from tapo_client import TapoCloudClient, TapoCloudError
 from smartthings_client import SmartThingsClient, SmartThingsError
@@ -67,6 +68,8 @@ def is_time_in_schedules(now_dt: datetime, schedules: List[Dict[str, Any]]) -> b
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "provider": os.environ.get("PLUG_PROVIDER", "smartthings"),
+    "webhook_on_url": os.environ.get("WEBHOOK_ON_URL", ""),
+    "webhook_off_url": os.environ.get("WEBHOOK_OFF_URL", ""),
     "smartthings_token": os.environ.get("SMARTTHINGS_TOKEN", ""),
     "smartthings_refresh_token": "",
     "smartthings_token_expires_at": None,
@@ -118,6 +121,10 @@ class TapoTempoManager:
         self._load_local_state()
 
     def _apply_env_fallbacks(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        if not cfg.get("webhook_on_url") and os.environ.get("WEBHOOK_ON_URL"):
+            cfg["webhook_on_url"] = os.environ["WEBHOOK_ON_URL"]
+        if not cfg.get("webhook_off_url") and os.environ.get("WEBHOOK_OFF_URL"):
+            cfg["webhook_off_url"] = os.environ["WEBHOOK_OFF_URL"]
         if not cfg.get("smartthings_token") and os.environ.get("SMARTTHINGS_TOKEN"):
             cfg["smartthings_token"] = os.environ["SMARTTHINGS_TOKEN"]
         if not cfg.get("smartthings_client_id") and os.environ.get("SMARTTHINGS_CLIENT_ID"):
@@ -349,7 +356,23 @@ class TapoTempoManager:
 
             return token
 
-    async def _set_device_state(self, device: Dict[str, Any], turn_on: bool) -> bool:
+    async def _call_webhook(self, turn_on: bool) -> bool:
+        url = (self.config.get("webhook_on_url") if turn_on else self.config.get("webhook_off_url")) or ""
+        url = url.strip()
+        if not url:
+            raise SmartThingsError(f"URL Webhook {'ON' if turn_on else 'OFF'} manquante.")
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(url)
+            if resp.status_code >= 400:
+                raise SmartThingsError(f"Erreur Webhook HTTP {resp.status_code}: {resp.text[:200]}")
+        return True
+
+    async def _set_device_state(self, device: Optional[Dict[str, Any]], turn_on: bool) -> bool:
+        provider = self.config.get("provider", "smartthings")
+        if provider == "webhook":
+            return await self._call_webhook(turn_on)
+        if not device or not device.get("device_id"):
+            raise SmartThingsError("Aucune prise sélectionnée.")
         if self._device_provider(device) == "smartthings":
             token = await self.get_valid_smartthings_token()
             return await self.st_client.set_plug_state(token, device["device_id"], turn_on)
@@ -375,11 +398,20 @@ class TapoTempoManager:
             await self.refresh_tempo(force=manual)
             decision = self.compute_desired_state()
             device = self.config.get("selected_device")
+            provider = self.config.get("provider", "smartthings")
 
-            if not device or not device.get("device_id"):
-                if manual:
-                    self.log("WARNING", "Synchronisation ignorée : aucune prise sélectionnée.")
-                return {"status": "no_device", "decision": decision}
+            if provider == "webhook":
+                if not (self.config.get("webhook_on_url") and self.config.get("webhook_off_url")):
+                    if manual:
+                        self.log("WARNING", "Synchronisation ignorée : URLs Webhook ON/OFF manquantes.")
+                    return {"status": "no_device", "decision": decision}
+                alias = "Webhook Alexa / Voice Monkey"
+            else:
+                if not device or not device.get("device_id"):
+                    if manual:
+                        self.log("WARNING", "Synchronisation ignorée : aucune prise sélectionnée.")
+                    return {"status": "no_device", "decision": decision}
+                alias = device.get("alias", "Prise")
 
             should_be_on = decision["should_be_on"]
             last_cmd = self.config.get("last_commanded_state")
@@ -394,7 +426,7 @@ class TapoTempoManager:
                 self.config["last_commanded_state"] = should_be_on
                 self.config["last_known_plug_state"] = should_be_on
                 self.config["last_sync"] = now_paris().isoformat()
-                self.log("INFO", f"Prise '{device.get('alias')}' → {state_str} ({decision['reason']})")
+                self.log("INFO", f"Prise '{alias}' → {state_str} ({decision['reason']})")
                 await self._record_supabase_event(
                     tempo_label=decision["tempo_label"],
                     action=f"AUTO_{'ON' if should_be_on else 'OFF'}",
@@ -405,7 +437,7 @@ class TapoTempoManager:
                     await NtfyService.send(
                         topic=self.config.get("ntfy_topic", ""),
                         title=f"Prise Tapo {state_str}",
-                        message=f"{device.get('alias')} : {state_str}\nMotif : {decision['reason']}",
+                        message=f"{alias} : {state_str}\nMotif : {decision['reason']}",
                         priority="default",
                         tags="electric_plug",
                         click_url=self.config.get("pwa_url") or None,
@@ -419,15 +451,17 @@ class TapoTempoManager:
     async def manual_switch(self, turn_on: bool) -> Dict[str, Any]:
         """Allume ou éteint manuellement la prise depuis la PWA."""
         device = self.config.get("selected_device")
-        if not device or not device.get("device_id"):
+        provider = self.config.get("provider", "smartthings")
+        if provider != "webhook" and (not device or not device.get("device_id")):
             raise SmartThingsError("Aucune prise sélectionnée.")
+        alias = "Webhook Alexa / Voice Monkey" if provider == "webhook" else device.get("alias", "Prise")
 
         await self._set_device_state(device, turn_on)
         self.config["last_known_plug_state"] = turn_on
         self.config["last_commanded_state"] = turn_on
         self.config["last_sync"] = now_paris().isoformat()
         state_str = "ALLUMÉE" if turn_on else "ÉTEINTE"
-        self.log("INFO", f"Commande manuelle : '{device.get('alias')}' → {state_str}")
+        self.log("INFO", f"Commande manuelle : '{alias}' → {state_str}")
         await self._record_supabase_event(
             tempo_label=(self.config.get("tempo_cache") or {}).get("label", "Inconnu"),
             action=f"MANUAL_{'ON' if turn_on else 'OFF'}",

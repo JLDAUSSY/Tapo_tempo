@@ -167,9 +167,12 @@ async function refreshStatus() {
 
     // Selected device & state
     const dev = cfg.selected_device;
-    document.getElementById("selected-device-name").textContent = dev
-      ? `${dev.alias} (${dev.model || "Tapo"})`
-      : "Aucune prise sélectionnée";
+    document.getElementById("selected-device-name").textContent =
+      (cfg.provider === "webhook")
+        ? "Webhook Alexa / Voice Monkey"
+        : dev
+        ? `${dev.alias} (${dev.model || "Tapo"})`
+        : "Aucune prise sélectionnée";
 
     const pill = document.getElementById("plug-state-pill");
     if (cfg.last_known_plug_state === true) {
@@ -215,6 +218,8 @@ async function refreshStatus() {
       oauthPill.textContent = "Non connecté";
     }
 
+    document.getElementById("input-webhook-on").value = cfg.webhook_on_url || "";
+    document.getElementById("input-webhook-off").value = cfg.webhook_off_url || "";
     document.getElementById("input-st-client-id").value = cfg.smartthings_client_id || "";
     document.getElementById("input-st-client-secret").placeholder = cfg.oauth_configured
       ? "Client Secret enregistré (laisser vide)"
@@ -268,6 +273,7 @@ function removeScheduleSlot(idx) {
 
 function onProviderChange() {
   const provider = document.getElementById("select-provider").value;
+  document.getElementById("panel-webhook").classList.toggle("hidden", provider !== "webhook");
   document.getElementById("panel-smartthings").classList.toggle("hidden", provider !== "smartthings");
   document.getElementById("panel-tplink").classList.toggle("hidden", provider !== "tplink_cloud");
 }
@@ -275,6 +281,8 @@ function onProviderChange() {
 async function saveSettings() {
   const payload = {
     provider: document.getElementById("select-provider").value,
+    webhook_on_url: document.getElementById("input-webhook-on").value.trim(),
+    webhook_off_url: document.getElementById("input-webhook-off").value.trim(),
     email: document.getElementById("input-email").value.trim(),
     ntfy_topic: document.getElementById("input-ntfy").value.trim(),
     notify_on_red: document.getElementById("chk-notify-red").checked,
