@@ -1,5 +1,5 @@
 // Service Worker pour Tapo Tempo PWA
-const CACHE_NAME = 'tapo-tempo-cache-v1';
+const CACHE_NAME = 'tapo-tempo-cache-v2';
 const ASSETS_TO_CACHE = [
   '/static/index.html',
   '/static/app.js',

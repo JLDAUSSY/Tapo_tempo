@@ -199,6 +199,12 @@ async function refreshStatus() {
     renderSchedules();
 
     // Form fields
+    const provider = cfg.provider || "smartthings";
+    document.getElementById("select-provider").value = provider;
+    onProviderChange(false);
+    document.getElementById("input-st-token").placeholder = cfg.has_smartthings_token
+      ? "Token enregistré (laisser vide si inchangé)"
+      : "Collez votre token SmartThings";
     document.getElementById("input-email").value = cfg.email || "";
     document.getElementById("input-ntfy").value = cfg.ntfy_topic || "";
     document.getElementById("chk-notify-red").checked = cfg.notify_on_red !== false;
@@ -243,8 +249,15 @@ function removeScheduleSlot(idx) {
   renderSchedules();
 }
 
+function onProviderChange() {
+  const provider = document.getElementById("select-provider").value;
+  document.getElementById("panel-smartthings").classList.toggle("hidden", provider !== "smartthings");
+  document.getElementById("panel-tplink").classList.toggle("hidden", provider !== "tplink_cloud");
+}
+
 async function saveSettings() {
   const payload = {
+    provider: document.getElementById("select-provider").value,
     email: document.getElementById("input-email").value.trim(),
     ntfy_topic: document.getElementById("input-ntfy").value.trim(),
     notify_on_red: document.getElementById("chk-notify-red").checked,
@@ -254,11 +267,27 @@ async function saveSettings() {
   };
   const pwd = document.getElementById("input-password").value;
   if (pwd) payload.password = pwd;
+  const stToken = document.getElementById("input-st-token").value.trim();
+  if (stToken) payload.smartthings_token = stToken;
 
   try {
     await api("/api/config", "POST", payload);
     document.getElementById("input-password").value = "";
+    document.getElementById("input-st-token").value = "";
     showToast("Configuration enregistrée", "success");
+    await refreshStatus();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function loadSmartThingsDevices() {
+  const token = document.getElementById("input-st-token").value.trim();
+  try {
+    showToast("Connexion à SmartThings...", "info");
+    const res = await api("/api/smartthings/devices", "POST", { token });
+    document.getElementById("input-st-token").value = "";
+    showToast(`${res.devices.length} appareil(s) trouvé(s)`, "success");
     await refreshStatus();
   } catch (err) {
     showToast(err.message, "error");

@@ -13,6 +13,7 @@ import logging
 
 from manager import manager, now_paris, PARIS_TZ
 from tapo_client import TapoCloudError
+from smartthings_client import SmartThingsError
 from services import NtfyService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -37,6 +38,7 @@ async def lifespan(app: FastAPI):
     yield
     scheduler.shutdown()
     await manager.client.close()
+    await manager.st_client.close()
     logger.info("Planificateur arrêté.")
 
 
@@ -66,11 +68,12 @@ async def health_check():
 
 @app.get("/api/status")
 async def get_status():
-    """Retourne l'état complet pour l'interface PWA (sans exposer le mot de passe)."""
+    """Retourne l'état complet pour l'interface PWA (sans exposer les secrets)."""
     await manager.refresh_tempo(force=False)
     decision = manager.compute_desired_state()
-    safe_cfg = {k: v for k, v in manager.config.items() if k != "password"}
+    safe_cfg = {k: v for k, v in manager.config.items() if k not in ("password", "smartthings_token")}
     safe_cfg["has_password"] = bool(manager.config.get("password"))
+    safe_cfg["has_smartthings_token"] = bool(manager.config.get("smartthings_token"))
     return {
         "paris_time": now_paris().strftime("%Y-%m-%d %H:%M:%S"),
         "config": safe_cfg,
@@ -98,11 +101,13 @@ async def set_bypass(payload: dict = Body(...)):
 async def update_config(payload: dict = Body(...)):
     """Met à jour les réglages (couleurs Tempo, plages horaires, prise, identifiants, ntfy)."""
     updates = {}
-    for key in ("email", "ntfy_topic", "pwa_url", "notify_on_switch", "notify_on_red"):
+    for key in ("provider", "email", "ntfy_topic", "pwa_url", "notify_on_switch", "notify_on_red"):
         if key in payload:
             updates[key] = payload[key]
     if payload.get("password"):
         updates["password"] = payload["password"]
+    if payload.get("smartthings_token"):
+        updates["smartthings_token"] = payload["smartthings_token"].strip()
     if "allowed_colors" in payload and isinstance(payload["allowed_colors"], dict):
         updates["allowed_colors"] = {
             "1": bool(payload["allowed_colors"].get("1", True)),
@@ -120,6 +125,23 @@ async def update_config(payload: dict = Body(...)):
     return {"status": "ok"}
 
 
+@app.post("/api/smartthings/devices")
+async def list_smartthings_devices(payload: dict = Body(default={})):
+    """Teste la connexion SmartThings et retourne la liste des appareils."""
+    token = (payload.get("token") or manager.config.get("smartthings_token") or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="Token SmartThings requis.")
+    try:
+        devices = await manager.st_client.get_devices(token)
+        manager.devices_cache = devices
+        await manager.save_config({"provider": "smartthings", "smartthings_token": token})
+        manager.log("INFO", f"Connexion SmartThings OK : {len(devices)} appareil(s) trouvé(s).")
+        return {"devices": devices}
+    except SmartThingsError as e:
+        manager.log("ERROR", str(e))
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.post("/api/tapo/devices")
 async def list_tapo_devices(payload: dict = Body(default={})):
     """Teste la connexion Cloud TP-Link et retourne la liste des appareils."""
@@ -130,9 +152,11 @@ async def list_tapo_devices(payload: dict = Body(default={})):
 
     try:
         devices = await manager.client.get_devices(email, password)
+        for d in devices:
+            d["provider"] = "tplink_cloud"
         manager.devices_cache = devices
         # Sauvegarder les identifiants si le test réussit
-        await manager.save_config({"email": email, "password": password})
+        await manager.save_config({"provider": "tplink_cloud", "email": email, "password": password})
         manager.log("INFO", f"Connexion Tapo Cloud OK : {len(devices)} appareil(s) trouvé(s).")
         return {"devices": devices}
     except TapoCloudError as e:
@@ -144,7 +168,7 @@ async def list_tapo_devices(payload: dict = Body(default={})):
 async def plug_on():
     try:
         return await manager.manual_switch(True)
-    except TapoCloudError as e:
+    except (TapoCloudError, SmartThingsError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
@@ -152,7 +176,7 @@ async def plug_on():
 async def plug_off():
     try:
         return await manager.manual_switch(False)
-    except TapoCloudError as e:
+    except (TapoCloudError, SmartThingsError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
@@ -161,7 +185,7 @@ async def plug_refresh():
     try:
         state = await manager.fetch_plug_status()
         return {"plug_on": state}
-    except TapoCloudError as e:
+    except (TapoCloudError, SmartThingsError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 

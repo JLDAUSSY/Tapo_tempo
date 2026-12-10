@@ -12,6 +12,7 @@ from typing import Dict, Any, List, Optional
 import logging
 
 from tapo_client import TapoCloudClient, TapoCloudError
+from smartthings_client import SmartThingsClient, SmartThingsError
 from services import TempoService, NtfyService, SupabaseService
 
 logger = logging.getLogger("tapo_manager")
@@ -65,6 +66,8 @@ def is_time_in_schedules(now_dt: datetime, schedules: List[Dict[str, Any]]) -> b
 
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    "provider": os.environ.get("PLUG_PROVIDER", "smartthings"),
+    "smartthings_token": os.environ.get("SMARTTHINGS_TOKEN", ""),
     "email": os.environ.get("TAPO_EMAIL", ""),
     "password": os.environ.get("TAPO_PASSWORD", ""),
     "selected_device": None,  # {"device_id": ..., "alias": ..., "model": ..., "device_type": ..., "app_server_url": ...}
@@ -102,12 +105,15 @@ class TapoTempoManager:
         ensure_data_dir()
         self.config: Dict[str, Any] = json.loads(json.dumps(DEFAULT_CONFIG))
         self.client = TapoCloudClient()
+        self.st_client = SmartThingsClient()
         self.supabase = SupabaseService()
         self.devices_cache: List[Dict[str, Any]] = []
         self._lock = asyncio.Lock()
         self._load_local_state()
 
     def _apply_env_fallbacks(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        if not cfg.get("smartthings_token") and os.environ.get("SMARTTHINGS_TOKEN"):
+            cfg["smartthings_token"] = os.environ["SMARTTHINGS_TOKEN"]
         if not cfg.get("email") and os.environ.get("TAPO_EMAIL"):
             cfg["email"] = os.environ["TAPO_EMAIL"]
         if not cfg.get("password") and os.environ.get("TAPO_PASSWORD"):
@@ -284,8 +290,28 @@ class TapoTempoManager:
             "reason": reason,
         }
 
+    def _device_provider(self, device: Dict[str, Any]) -> str:
+        return device.get("provider") or self.config.get("provider", "smartthings")
+
+    async def _set_device_state(self, device: Dict[str, Any], turn_on: bool) -> bool:
+        if self._device_provider(device) == "smartthings":
+            token = self.config.get("smartthings_token", "")
+            return await self.st_client.set_plug_state(token, device["device_id"], turn_on)
+        email = self.config.get("email", "")
+        password = self.config.get("password", "")
+        if not email or not password:
+            raise TapoCloudError("Identifiants Tapo manquants.")
+        return await self.client.set_plug_state(
+            email=email,
+            password=password,
+            device_id=device["device_id"],
+            app_server_url=device.get("app_server_url", ""),
+            device_type=device.get("device_type", ""),
+            turn_on=turn_on,
+        )
+
     async def evaluate_and_apply(self, manual: bool = False) -> Dict[str, Any]:
-        """Évalue les règles Tempo + plages horaires et applique l'état à la prise Tapo."""
+        """Évalue les règles Tempo + plages horaires et applique l'état à la prise."""
         async with self._lock:
             if not manual and not self.config.get("enabled", True):
                 return {"status": "paused", "message": "Automatisation débrayée"}
@@ -293,18 +319,11 @@ class TapoTempoManager:
             await self.refresh_tempo(force=manual)
             decision = self.compute_desired_state()
             device = self.config.get("selected_device")
-            email = self.config.get("email", "")
-            password = self.config.get("password", "")
 
             if not device or not device.get("device_id"):
                 if manual:
-                    self.log("WARNING", "Synchronisation ignorée : aucune prise Tapo sélectionnée.")
+                    self.log("WARNING", "Synchronisation ignorée : aucune prise sélectionnée.")
                 return {"status": "no_device", "decision": decision}
-
-            if not email or not password:
-                if manual:
-                    self.log("WARNING", "Synchronisation ignorée : identifiants Tapo manquants.")
-                return {"status": "no_credentials", "decision": decision}
 
             should_be_on = decision["should_be_on"]
             last_cmd = self.config.get("last_commanded_state")
@@ -314,14 +333,7 @@ class TapoTempoManager:
                 return {"status": "unchanged", "decision": decision}
 
             try:
-                await self.client.set_plug_state(
-                    email=email,
-                    password=password,
-                    device_id=device["device_id"],
-                    app_server_url=device.get("app_server_url", ""),
-                    device_type=device.get("device_type", ""),
-                    turn_on=should_be_on,
-                )
+                await self._set_device_state(device, should_be_on)
                 state_str = "ALLUMÉE" if should_be_on else "ÉTEINTE"
                 self.config["last_commanded_state"] = should_be_on
                 self.config["last_known_plug_state"] = should_be_on
@@ -344,28 +356,17 @@ class TapoTempoManager:
                     )
                 await self.save_config()
                 return {"status": "applied", "plug_on": should_be_on, "decision": decision}
-            except TapoCloudError as e:
-                self.log("ERROR", f"Erreur commande Tapo : {e}")
+            except (TapoCloudError, SmartThingsError) as e:
+                self.log("ERROR", f"Erreur commande prise : {e}")
                 return {"status": "error", "error": str(e), "decision": decision}
 
     async def manual_switch(self, turn_on: bool) -> Dict[str, Any]:
         """Allume ou éteint manuellement la prise depuis la PWA."""
         device = self.config.get("selected_device")
-        email = self.config.get("email", "")
-        password = self.config.get("password", "")
         if not device or not device.get("device_id"):
-            raise TapoCloudError("Aucune prise sélectionnée.")
-        if not email or not password:
-            raise TapoCloudError("Identifiants Tapo manquants.")
+            raise SmartThingsError("Aucune prise sélectionnée.")
 
-        await self.client.set_plug_state(
-            email=email,
-            password=password,
-            device_id=device["device_id"],
-            app_server_url=device.get("app_server_url", ""),
-            device_type=device.get("device_type", ""),
-            turn_on=turn_on,
-        )
+        await self._set_device_state(device, turn_on)
         self.config["last_known_plug_state"] = turn_on
         self.config["last_commanded_state"] = turn_on
         self.config["last_sync"] = now_paris().isoformat()
@@ -381,19 +382,25 @@ class TapoTempoManager:
         return {"plug_on": turn_on}
 
     async def fetch_plug_status(self) -> Optional[bool]:
-        """Interroge l'état réel de la prise sur le Cloud TP-Link."""
+        """Interroge l'état réel de la prise."""
         device = self.config.get("selected_device")
-        email = self.config.get("email", "")
-        password = self.config.get("password", "")
-        if not device or not device.get("device_id") or not email or not password:
+        if not device or not device.get("device_id"):
             return None
-        state = await self.client.get_plug_state(
-            email=email,
-            password=password,
-            device_id=device["device_id"],
-            app_server_url=device.get("app_server_url", ""),
-            device_type=device.get("device_type", ""),
-        )
+        if self._device_provider(device) == "smartthings":
+            token = self.config.get("smartthings_token", "")
+            state = await self.st_client.get_plug_state(token, device["device_id"])
+        else:
+            email = self.config.get("email", "")
+            password = self.config.get("password", "")
+            if not email or not password:
+                return None
+            state = await self.client.get_plug_state(
+                email=email,
+                password=password,
+                device_id=device["device_id"],
+                app_server_url=device.get("app_server_url", ""),
+                device_type=device.get("device_type", ""),
+            )
         if state is not None:
             self.config["last_known_plug_state"] = state
             self.config["last_sync"] = now_paris().isoformat()
