@@ -6,7 +6,7 @@ Tapo Cloud + EDF Tempo (cycle 06h-06h) + Notifications ntfy.sh (fuseau Europe/Pa
 import json
 import os
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import Dict, Any, List, Optional
 import logging
@@ -68,6 +68,11 @@ def is_time_in_schedules(now_dt: datetime, schedules: List[Dict[str, Any]]) -> b
 DEFAULT_CONFIG: Dict[str, Any] = {
     "provider": os.environ.get("PLUG_PROVIDER", "smartthings"),
     "smartthings_token": os.environ.get("SMARTTHINGS_TOKEN", ""),
+    "smartthings_refresh_token": "",
+    "smartthings_token_expires_at": None,
+    "smartthings_client_id": os.environ.get("SMARTTHINGS_CLIENT_ID", ""),
+    "smartthings_client_secret": os.environ.get("SMARTTHINGS_CLIENT_SECRET", ""),
+    "oauth_state": None,
     "email": os.environ.get("TAPO_EMAIL", ""),
     "password": os.environ.get("TAPO_PASSWORD", ""),
     "selected_device": None,  # {"device_id": ..., "alias": ..., "model": ..., "device_type": ..., "app_server_url": ...}
@@ -109,11 +114,16 @@ class TapoTempoManager:
         self.supabase = SupabaseService()
         self.devices_cache: List[Dict[str, Any]] = []
         self._lock = asyncio.Lock()
+        self._token_lock = asyncio.Lock()
         self._load_local_state()
 
     def _apply_env_fallbacks(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         if not cfg.get("smartthings_token") and os.environ.get("SMARTTHINGS_TOKEN"):
             cfg["smartthings_token"] = os.environ["SMARTTHINGS_TOKEN"]
+        if not cfg.get("smartthings_client_id") and os.environ.get("SMARTTHINGS_CLIENT_ID"):
+            cfg["smartthings_client_id"] = os.environ["SMARTTHINGS_CLIENT_ID"]
+        if not cfg.get("smartthings_client_secret") and os.environ.get("SMARTTHINGS_CLIENT_SECRET"):
+            cfg["smartthings_client_secret"] = os.environ["SMARTTHINGS_CLIENT_SECRET"]
         if not cfg.get("email") and os.environ.get("TAPO_EMAIL"):
             cfg["email"] = os.environ["TAPO_EMAIL"]
         if not cfg.get("password") and os.environ.get("TAPO_PASSWORD"):
@@ -293,9 +303,55 @@ class TapoTempoManager:
     def _device_provider(self, device: Dict[str, Any]) -> str:
         return device.get("provider") or self.config.get("provider", "smartthings")
 
+    async def save_oauth_tokens(self, token_data: Dict[str, Any]):
+        """Sauvegarde access_token, refresh_token (usage unique!) et date d'expiration."""
+        expires_in = int(token_data.get("expires_in", 86400))
+        expires_at = (now_paris() + timedelta(seconds=expires_in)).isoformat()
+        await self.save_config({
+            "provider": "smartthings",
+            "smartthings_token": token_data.get("access_token", ""),
+            "smartthings_refresh_token": token_data.get("refresh_token", ""),
+            "smartthings_token_expires_at": expires_at,
+        })
+
+    async def get_valid_smartthings_token(self, force_refresh: bool = False) -> str:
+        """Retourne un token SmartThings valide, en le renouvelant via OAuth2 si besoin."""
+        async with self._token_lock:
+            token = self.config.get("smartthings_token", "")
+            refresh_tok = self.config.get("smartthings_refresh_token", "")
+            client_id = self.config.get("smartthings_client_id", "")
+            client_secret = self.config.get("smartthings_client_secret", "")
+
+            if not (refresh_tok and client_id and client_secret):
+                return token
+
+            need_refresh = force_refresh or not token
+            exp_str = self.config.get("smartthings_token_expires_at")
+            if not need_refresh and exp_str:
+                try:
+                    exp_dt = datetime.fromisoformat(exp_str)
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=PARIS_TZ)
+                    if now_paris() >= (exp_dt - timedelta(minutes=15)):
+                        need_refresh = True
+                except Exception:
+                    need_refresh = True
+
+            if need_refresh:
+                try:
+                    data = await self.st_client.refresh_tokens(client_id, client_secret, refresh_tok)
+                    await self.save_oauth_tokens(data)
+                    self.log("INFO", "Token SmartThings renouvelé automatiquement (OAuth2).")
+                    return data.get("access_token", "")
+                except SmartThingsError as e:
+                    self.log("ERROR", f"Renouvellement OAuth2 SmartThings échoué : {e}")
+                    raise
+
+            return token
+
     async def _set_device_state(self, device: Dict[str, Any], turn_on: bool) -> bool:
         if self._device_provider(device) == "smartthings":
-            token = self.config.get("smartthings_token", "")
+            token = await self.get_valid_smartthings_token()
             return await self.st_client.set_plug_state(token, device["device_id"], turn_on)
         email = self.config.get("email", "")
         password = self.config.get("password", "")
@@ -387,7 +443,7 @@ class TapoTempoManager:
         if not device or not device.get("device_id"):
             return None
         if self._device_provider(device) == "smartthings":
-            token = self.config.get("smartthings_token", "")
+            token = await self.get_valid_smartthings_token()
             state = await self.st_client.get_plug_state(token, device["device_id"])
         else:
             email = self.config.get("email", "")

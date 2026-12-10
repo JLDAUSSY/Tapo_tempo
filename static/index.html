@@ -201,11 +201,29 @@
       </div>
 
       <div id="panel-smartthings" class="space-y-2.5">
+        <!-- OAuth2 Permanent -->
+        <div class="rounded-xl bg-slate-950/80 border border-slate-800 p-3 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-bold text-slate-200">Connexion permanente (OAuth2)</span>
+            <span id="oauth-status-pill" class="text-[11px] font-semibold text-slate-400">Non connecté</span>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input id="input-st-client-id" type="text" placeholder="Client ID SmartThings"
+                   class="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-brand-500">
+            <input id="input-st-client-secret" type="password" placeholder="Client Secret (laisser vide si inchangé)"
+                   class="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-brand-500">
+          </div>
+          <button onclick="connectSmartThingsOAuth()"
+                  class="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition shadow">
+            🔗 Connecter SmartThings (permanent)
+          </button>
+        </div>
+
+        <!-- Token manuel 24h (repli / test) -->
         <div>
-          <label class="block text-[11px] text-slate-400 mb-1">Token SmartThings (account.smartthings.com/tokens)</label>
+          <label class="block text-[11px] text-slate-400 mb-1">Ou Token manuel SmartThings (expire après 24h)</label>
           <input id="input-st-token" type="password" placeholder="Collez votre token SmartThings (laisser vide si inchangé)"
                  class="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-brand-500">
-          <p class="text-[10px] text-amber-300/80 mt-1">Note : les jetons simples SmartThings expirent après 24h.</p>
         </div>
         <button onclick="loadSmartThingsDevices()"
                 class="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-white transition">

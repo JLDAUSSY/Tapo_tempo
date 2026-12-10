@@ -202,6 +202,23 @@ async function refreshStatus() {
     const provider = cfg.provider || "smartthings";
     document.getElementById("select-provider").value = provider;
     onProviderChange(false);
+
+    const oauthPill = document.getElementById("oauth-status-pill");
+    if (cfg.has_smartthings_oauth) {
+      oauthPill.className = "text-[11px] font-semibold text-emerald-400";
+      oauthPill.textContent = "✅ Connecté (auto-renouvelé)";
+    } else if (cfg.has_smartthings_token) {
+      oauthPill.className = "text-[11px] font-semibold text-amber-300";
+      oauthPill.textContent = "⏳ Jeton temporaire 24h";
+    } else {
+      oauthPill.className = "text-[11px] font-semibold text-slate-400";
+      oauthPill.textContent = "Non connecté";
+    }
+
+    document.getElementById("input-st-client-id").value = cfg.smartthings_client_id || "";
+    document.getElementById("input-st-client-secret").placeholder = cfg.oauth_configured
+      ? "Client Secret enregistré (laisser vide)"
+      : "Client Secret SmartThings";
     document.getElementById("input-st-token").placeholder = cfg.has_smartthings_token
       ? "Token enregistré (laisser vide si inchangé)"
       : "Collez votre token SmartThings";
@@ -264,21 +281,42 @@ async function saveSettings() {
     notify_on_switch: document.getElementById("chk-notify-switch").checked,
     allowed_colors: localColors,
     schedules: localSchedules,
+    smartthings_client_id: document.getElementById("input-st-client-id").value.trim(),
   };
   const pwd = document.getElementById("input-password").value;
   if (pwd) payload.password = pwd;
+  const stSecret = document.getElementById("input-st-client-secret").value.trim();
+  if (stSecret) payload.smartthings_client_secret = stSecret;
   const stToken = document.getElementById("input-st-token").value.trim();
   if (stToken) payload.smartthings_token = stToken;
 
   try {
     await api("/api/config", "POST", payload);
     document.getElementById("input-password").value = "";
+    document.getElementById("input-st-client-secret").value = "";
     document.getElementById("input-st-token").value = "";
     showToast("Configuration enregistrée", "success");
     await refreshStatus();
   } catch (err) {
     showToast(err.message, "error");
   }
+}
+
+async function connectSmartThingsOAuth() {
+  const clientId = document.getElementById("input-st-client-id").value.trim();
+  const clientSecret = document.getElementById("input-st-client-secret").value.trim();
+  if (clientId || clientSecret) {
+    const payload = {};
+    if (clientId) payload.smartthings_client_id = clientId;
+    if (clientSecret) payload.smartthings_client_secret = clientSecret;
+    try {
+      await api("/api/config", "POST", payload);
+    } catch (err) {
+      showToast(err.message, "error");
+      return;
+    }
+  }
+  window.location.href = "/api/smartthings/oauth/start";
 }
 
 async function loadSmartThingsDevices() {

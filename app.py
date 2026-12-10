@@ -4,8 +4,9 @@ Application FastAPI principale servant l'API REST, les tâches d'arrière-plan
 """
 
 import os
+import secrets
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Body
+from fastapi import FastAPI, HTTPException, Body, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -24,6 +25,12 @@ scheduler = AsyncIOScheduler(timezone=PARIS_TZ)
 
 async def scheduled_worker():
     """Tâche exécutée chaque minute (heure de Paris)."""
+    # Maintenir le token OAuth2 SmartThings à jour même si l'automatisation est en pause
+    if manager.config.get("smartthings_refresh_token"):
+        try:
+            await manager.get_valid_smartthings_token()
+        except Exception:
+            pass
     if not manager.config.get("enabled", True):
         return
     await manager.evaluate_and_apply(manual=False)
@@ -71,9 +78,17 @@ async def get_status():
     """Retourne l'état complet pour l'interface PWA (sans exposer les secrets)."""
     await manager.refresh_tempo(force=False)
     decision = manager.compute_desired_state()
-    safe_cfg = {k: v for k, v in manager.config.items() if k not in ("password", "smartthings_token")}
+    safe_cfg = {
+        k: v
+        for k, v in manager.config.items()
+        if k not in ("password", "smartthings_token", "smartthings_refresh_token", "smartthings_client_secret", "oauth_state")
+    }
     safe_cfg["has_password"] = bool(manager.config.get("password"))
     safe_cfg["has_smartthings_token"] = bool(manager.config.get("smartthings_token"))
+    safe_cfg["has_smartthings_oauth"] = bool(manager.config.get("smartthings_refresh_token"))
+    safe_cfg["oauth_configured"] = bool(
+        manager.config.get("smartthings_client_id") and manager.config.get("smartthings_client_secret")
+    )
     return {
         "paris_time": now_paris().strftime("%Y-%m-%d %H:%M:%S"),
         "config": safe_cfg,
@@ -101,13 +116,17 @@ async def set_bypass(payload: dict = Body(...)):
 async def update_config(payload: dict = Body(...)):
     """Met à jour les réglages (couleurs Tempo, plages horaires, prise, identifiants, ntfy)."""
     updates = {}
-    for key in ("provider", "email", "ntfy_topic", "pwa_url", "notify_on_switch", "notify_on_red"):
+    for key in ("provider", "email", "ntfy_topic", "pwa_url", "notify_on_switch", "notify_on_red", "smartthings_client_id"):
         if key in payload:
             updates[key] = payload[key]
     if payload.get("password"):
         updates["password"] = payload["password"]
+    if payload.get("smartthings_client_secret"):
+        updates["smartthings_client_secret"] = payload["smartthings_client_secret"].strip()
     if payload.get("smartthings_token"):
         updates["smartthings_token"] = payload["smartthings_token"].strip()
+        updates["smartthings_refresh_token"] = ""
+        updates["smartthings_token_expires_at"] = None
     if "allowed_colors" in payload and isinstance(payload["allowed_colors"], dict):
         updates["allowed_colors"] = {
             "1": bool(payload["allowed_colors"].get("1", True)),
@@ -125,16 +144,75 @@ async def update_config(payload: dict = Body(...)):
     return {"status": "ok"}
 
 
+def _oauth_redirect_uri(request: Request) -> str:
+    url = str(request.url_for("smartthings_oauth_callback"))
+    if request.headers.get("x-forwarded-proto") == "https" and url.startswith("http://"):
+        url = "https://" + url[7:]
+    return url
+
+
+@app.get("/api/smartthings/oauth/start")
+async def smartthings_oauth_start(request: Request):
+    client_id = (manager.config.get("smartthings_client_id") or "").strip()
+    client_secret = (manager.config.get("smartthings_client_secret") or "").strip()
+    if not client_id or not client_secret:
+        raise HTTPException(
+            status_code=400,
+            detail="SMARTTHINGS_CLIENT_ID et SMARTTHINGS_CLIENT_SECRET requis.",
+        )
+    state = secrets.token_urlsafe(24)
+    await manager.save_config({"oauth_state": state})
+    redirect_uri = _oauth_redirect_uri(request)
+    auth_url = manager.st_client.build_oauth_authorize_url(client_id, redirect_uri, state)
+    return RedirectResponse(url=auth_url)
+
+
+@app.get("/api/smartthings/oauth/callback", name="smartthings_oauth_callback")
+async def smartthings_oauth_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    if error:
+        manager.log("ERROR", f"OAuth SmartThings refusé : {error}")
+        return RedirectResponse(url=f"/static/index.html?oauth=error&msg={error}")
+    expected_state = manager.config.get("oauth_state")
+    if not code or not state or state != expected_state:
+        manager.log("ERROR", "OAuth SmartThings : state invalide ou code manquant.")
+        return RedirectResponse(url="/static/index.html?oauth=error&msg=invalid_state")
+
+    client_id = (manager.config.get("smartthings_client_id") or "").strip()
+    client_secret = (manager.config.get("smartthings_client_secret") or "").strip()
+    redirect_uri = _oauth_redirect_uri(request)
+    try:
+        token_data = await manager.st_client.exchange_code(client_id, client_secret, redirect_uri, code)
+        await manager.save_oauth_tokens(token_data)
+        await manager.save_config({"oauth_state": None})
+        manager.log("INFO", "Connexion permanente SmartThings OAuth2 réussie !")
+        try:
+            devices = await manager.st_client.get_devices(token_data.get("access_token", ""))
+            manager.devices_cache = devices
+        except Exception:
+            pass
+        return RedirectResponse(url="/static/index.html?oauth=ok")
+    except SmartThingsError as e:
+        manager.log("ERROR", str(e))
+        return RedirectResponse(url="/static/index.html?oauth=error&msg=token_exchange_failed")
+
+
 @app.post("/api/smartthings/devices")
 async def list_smartthings_devices(payload: dict = Body(default={})):
     """Teste la connexion SmartThings et retourne la liste des appareils."""
-    token = (payload.get("token") or manager.config.get("smartthings_token") or "").strip()
+    explicit_token = (payload.get("token") or "").strip()
+    token = explicit_token or await manager.get_valid_smartthings_token()
     if not token:
         raise HTTPException(status_code=400, detail="Token SmartThings requis.")
     try:
         devices = await manager.st_client.get_devices(token)
         manager.devices_cache = devices
-        await manager.save_config({"provider": "smartthings", "smartthings_token": token})
+        if explicit_token:
+            await manager.save_config({
+                "provider": "smartthings",
+                "smartthings_token": explicit_token,
+                "smartthings_refresh_token": "",
+                "smartthings_token_expires_at": None,
+            })
         manager.log("INFO", f"Connexion SmartThings OK : {len(devices)} appareil(s) trouvé(s).")
         return {"devices": devices}
     except SmartThingsError as e:

@@ -2,13 +2,18 @@
 Client SmartThings REST API v1 pour piloter à distance les prises Tapo liées à SmartThings.
 """
 
+import base64
 import logging
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlencode
 import httpx
 
 logger = logging.getLogger("smartthings_client")
 
 SMARTTHINGS_API_BASE = "https://api.smartthings.com/v1"
+SMARTTHINGS_OAUTH_AUTH_URL = "https://api.smartthings.com/oauth/authorize"
+SMARTTHINGS_OAUTH_TOKEN_URL = "https://api.smartthings.com/oauth/token"
+SMARTTHINGS_OAUTH_SCOPES = "r:devices:* x:devices:*"
 
 
 class SmartThingsError(Exception):
@@ -37,6 +42,64 @@ class SmartThingsClient:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+
+    @staticmethod
+    def build_oauth_authorize_url(client_id: str, redirect_uri: str, state: str) -> str:
+        params = urlencode({
+            "client_id": client_id.strip(),
+            "scope": SMARTTHINGS_OAUTH_SCOPES,
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "state": state,
+        })
+        return f"{SMARTTHINGS_OAUTH_AUTH_URL}?{params}"
+
+    @staticmethod
+    def _basic_auth_header(client_id: str, client_secret: str) -> str:
+        raw = f"{client_id.strip()}:{client_secret.strip()}".encode("utf-8")
+        return "Basic " + base64.b64encode(raw).decode("ascii")
+
+    async def exchange_code(
+        self, client_id: str, client_secret: str, redirect_uri: str, code: str
+    ) -> Dict[str, Any]:
+        http = await self._get_http()
+        resp = await http.post(
+            SMARTTHINGS_OAUTH_TOKEN_URL,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Authorization": self._basic_auth_header(client_id, client_secret),
+            },
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_id.strip(),
+                "client_secret": client_secret.strip(),
+                "redirect_uri": redirect_uri,
+                "code": code,
+            },
+        )
+        if resp.status_code != 200:
+            raise SmartThingsError(f"Échec échange OAuth SmartThings ({resp.status_code}): {resp.text}")
+        return resp.json()
+
+    async def refresh_tokens(
+        self, client_id: str, client_secret: str, refresh_token: str
+    ) -> Dict[str, Any]:
+        http = await self._get_http()
+        resp = await http.post(
+            SMARTTHINGS_OAUTH_TOKEN_URL,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Authorization": self._basic_auth_header(client_id, client_secret),
+            },
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token.strip(),
+                "client_id": client_id.strip(),
+            },
+        )
+        if resp.status_code != 200:
+            raise SmartThingsError(f"Échec renouvellement token SmartThings ({resp.status_code}): {resp.text}")
+        return resp.json()
 
     async def get_devices(self, token: str) -> List[Dict[str, Any]]:
         if not token or not token.strip():
