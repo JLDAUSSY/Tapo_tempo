@@ -273,6 +273,17 @@ async def sync_now():
     return await manager.evaluate_and_apply(manual=True)
 
 
+@app.get("/api/history")
+async def get_history(limit: int = 300):
+    """Retourne l'historique des états ON/OFF pour le graphique temporel."""
+    rows = await manager.get_history(limit=min(max(limit, 10), 1000))
+    return {
+        "rows": rows,
+        "current_plug_on": manager.config.get("last_known_plug_state"),
+        "now": now_paris().isoformat(),
+    }
+
+
 @app.post("/api/ntfy/test")
 async def test_ntfy():
     topic = manager.config.get("ntfy_topic", "")

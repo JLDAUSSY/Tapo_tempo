@@ -23,6 +23,7 @@ PARIS_TZ = ZoneInfo("Europe/Paris")
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
 LOGS_FILE = os.path.join(DATA_DIR, "logs.json")
+HISTORY_FILE = os.path.join(DATA_DIR, "history.json")
 
 
 def now_paris() -> datetime:
@@ -198,16 +199,42 @@ class TapoTempoManager:
         return []
 
     async def _record_supabase_event(self, tempo_label: str, action: str, plug_on: Optional[bool], details: str):
+        device = self.config.get("selected_device") or {}
+        alias = "Webhook Alexa / Voice Monkey" if self.config.get("provider") == "webhook" else device.get("alias", "")
+        row = {
+            "recorded_at": now_paris().isoformat(),
+            "device_alias": alias,
+            "tempo_color": tempo_label,
+            "action_taken": action,
+            "plug_on": plug_on,
+            "details": details,
+        }
+        # Sauvegarde locale en repli
+        try:
+            hist = []
+            if os.path.exists(HISTORY_FILE):
+                with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                    hist = json.load(f)
+            hist.insert(0, row)
+            with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+                json.dump(hist[:500], f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
         if self.supabase.enabled:
-            device = self.config.get("selected_device") or {}
-            await self.supabase.insert_event_row({
-                "recorded_at": now_paris().isoformat(),
-                "device_alias": device.get("alias", ""),
-                "tempo_color": tempo_label,
-                "action_taken": action,
-                "plug_on": plug_on,
-                "details": details,
-            })
+            await self.supabase.insert_event_row(row)
+
+    async def get_history(self, limit: int = 300) -> List[Dict[str, Any]]:
+        if self.supabase.enabled:
+            rows = await self.supabase.fetch_event_history(limit=limit)
+            if rows:
+                return rows
+        if os.path.exists(HISTORY_FILE):
+            try:
+                with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)[:limit]
+            except Exception:
+                return []
+        return []
 
     async def refresh_tempo(self, force: bool = False) -> Dict[str, Any]:
         """Rafraîchit la couleur Tempo de la période en cours (06h -> 06h)."""

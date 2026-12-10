@@ -3,6 +3,10 @@
 let appState = null;
 let localSchedules = [];
 let localColors = { "1": true, "2": true, "3": false };
+let historyCache = [];
+let chartDays = 7;
+let activeChartTab = "step";
+let onChartInstance = null;
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/static/sw.js").catch(() => {});
@@ -234,9 +238,210 @@ async function refreshStatus() {
 
     renderDevices(data.devices_cache, cfg.selected_device);
     renderLogs(data.logs);
+    await loadHistory();
   } catch (err) {
     showToast(err.message, "error");
   }
+}
+
+async function loadHistory() {
+  try {
+    const res = await api("/api/history?limit=400");
+    historyCache = res.rows || [];
+    renderCharts();
+  } catch (_) {}
+}
+
+function setChartDays(days) {
+  chartDays = days;
+  [1, 7, 15, 30].forEach((d) => {
+    const btn = document.getElementById(`btn-days-${d}`);
+    if (!btn) return;
+    btn.className =
+      d === days
+        ? "px-2 py-0.5 rounded bg-brand-600 text-white font-semibold"
+        : "px-2 py-0.5 rounded bg-slate-800 text-slate-300";
+  });
+  renderCharts();
+}
+
+function switchChartTab(tab) {
+  activeChartTab = tab;
+  document.getElementById("chart-step-view").classList.toggle("hidden", tab !== "step");
+  document.getElementById("chart-gantt-view").classList.toggle("hidden", tab !== "gantt");
+  document.getElementById("tab-step").className =
+    tab === "step"
+      ? "px-3 py-1 rounded-lg bg-brand-600 text-white font-semibold"
+      : "px-3 py-1 rounded-lg bg-slate-800 text-slate-300";
+  document.getElementById("tab-gantt").className =
+    tab === "gantt"
+      ? "px-3 py-1 rounded-lg bg-brand-600 text-white font-semibold"
+      : "px-3 py-1 rounded-lg bg-slate-800 text-slate-300";
+  renderCharts();
+}
+
+function renderCharts() {
+  const cutoff = Date.now() - chartDays * 86400 * 1000;
+  const rows = [...historyCache]
+    .filter((r) => r.recorded_at && new Date(r.recorded_at).getTime() >= cutoff && r.plug_on !== null && r.plug_on !== undefined)
+    .sort((a, b) => new Date(a.recorded_at) - new Date(b.recorded_at));
+
+  if (activeChartTab === "step") {
+    renderStepChart(rows);
+  } else {
+    renderGanttChart(rows);
+  }
+}
+
+function renderStepChart(rows) {
+  const canvas = document.getElementById("on-chart-canvas");
+  if (!canvas || typeof Chart === "undefined") return;
+  if (onChartInstance) {
+    onChartInstance.destroy();
+    onChartInstance = null;
+  }
+
+  const points = rows.map((r) => ({
+    x: new Date(r.recorded_at).toLocaleString("fr-FR", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    }),
+    y: r.plug_on ? 1 : 0,
+    tempo: r.tempo_color || "",
+    action: r.action_taken || "",
+  }));
+
+  if (points.length) {
+    const last = points[points.length - 1];
+    points.push({
+      x: "Maintenant",
+      y: last.y,
+      tempo: last.tempo,
+      action: "État actuel",
+    });
+  }
+
+  onChartInstance = new Chart(canvas, {
+    type: "line",
+    data: {
+      labels: points.map((p) => p.x),
+      datasets: [
+        {
+          label: "Prise (1 = ON, 0 = OFF)",
+          data: points.map((p) => p.y),
+          stepped: "after",
+          borderColor: "#10b981",
+          backgroundColor: "rgba(16, 185, 129, 0.2)",
+          fill: true,
+          borderWidth: 2,
+          pointRadius: 3,
+          pointBackgroundColor: points.map((p) => (p.y === 1 ? "#10b981" : "#64748b")),
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: "#cbd5e1", font: { size: 10 } } },
+        tooltip: {
+          callbacks: {
+            label: (ctx) => {
+              const pt = points[ctx.dataIndex];
+              return `${pt.y === 1 ? "⚡ ON" : "⭘ OFF"} (${pt.tempo || "Tempo ?"} · ${pt.action})`;
+            },
+          },
+        },
+      },
+      scales: {
+        x: { ticks: { color: "#94a3b8", font: { size: 9 }, maxRotation: 35 }, grid: { color: "#1e293b" } },
+        y: {
+          min: -0.1,
+          max: 1.2,
+          ticks: {
+            stepSize: 1,
+            color: "#94a3b8",
+            font: { size: 10 },
+            callback: (v) => (v === 1 ? "ON" : v === 0 ? "OFF" : ""),
+          },
+          grid: { color: "#1e293b" },
+        },
+      },
+    },
+  });
+}
+
+function renderGanttChart(rows) {
+  const container = document.getElementById("chart-gantt-view");
+  if (!rows.length) {
+    container.innerHTML = `<div class="text-center py-6 text-slate-500 text-xs">Aucune donnée enregistrée sur les ${chartDays} derniers jours.</div>`;
+    return;
+  }
+
+  // Regrouper par jour (YYYY-MM-DD) et calculer les heures ON approximatives
+  const byDay = {};
+  for (let i = 0; i < rows.length; i++) {
+    const cur = rows[i];
+    const t0 = new Date(cur.recorded_at).getTime();
+    const dayKey = cur.recorded_at.slice(0, 10);
+    if (!byDay[dayKey]) byDay[dayKey] = { tempo: cur.tempo_color, hoursOn: 0, anyOn: false };
+    if (cur.tempo_color) byDay[dayKey].tempo = cur.tempo_color;
+    if (cur.plug_on) {
+      byDay[dayKey].anyOn = true;
+      const t1 = i + 1 < rows.length ? new Date(rows[i + 1].recorded_at).getTime() : Date.now();
+      const hrs = Math.max(0, Math.min(24, (t1 - t0) / 3600000));
+      byDay[dayKey].hoursOn += hrs;
+    }
+  }
+
+  const days = Object.keys(byDay).sort();
+  const tempoDot = (t) => {
+    if (t === "Bleu") return '<span class="inline-block w-2 h-2 rounded-full bg-sky-400"></span>';
+    if (t === "Blanc") return '<span class="inline-block w-2 h-2 rounded-full bg-slate-100"></span>';
+    if (t === "Rouge") return '<span class="inline-block w-2 h-2 rounded-full bg-rose-500"></span>';
+    return '<span class="inline-block w-2 h-2 rounded-full bg-slate-700"></span>';
+  };
+
+  const headers = days
+    .map(
+      (d) => `
+    <th class="px-1 py-1 text-center font-normal min-w-[42px]">
+      <div class="flex flex-col items-center gap-1">
+        ${tempoDot(byDay[d].tempo)}
+        <span class="text-[9px] text-slate-400">${d.slice(8, 10)}/${d.slice(5, 7)}</span>
+      </div>
+    </th>
+  `
+    )
+    .join("");
+
+  const cells = days
+    .map((d) => {
+      const info = byDay[d];
+      const hrsLbl = info.hoursOn >= 0.1 ? `${info.hoursOn.toFixed(1)}h` : "ON";
+      if (info.anyOn) {
+        return `<td class="px-0.5 py-1.5 text-center"><span class="inline-flex w-full h-6 rounded-md bg-emerald-600 text-white text-[9px] font-bold items-center justify-center">${hrsLbl}</span></td>`;
+      }
+      return `<td class="px-0.5 py-1.5 text-center"><span class="inline-flex w-full h-6 rounded-md bg-slate-950 border border-slate-800 text-[9px] text-slate-600 items-center justify-center">-</span></td>`;
+    })
+    .join("");
+
+  container.innerHTML = `
+    <div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-3">
+      <span class="flex items-center gap-1"><span class="w-3 h-3 rounded bg-emerald-600 inline-block"></span> Prise allumée</span>
+      <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-sky-400 inline-block"></span> Bleu</span>
+      <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-slate-100 inline-block"></span> Blanc</span>
+      <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-rose-500 inline-block"></span> Rouge</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="w-full border-collapse">
+        <thead><tr>${headers}</tr></thead>
+        <tbody><tr>${cells}</tr></tbody>
+      </table>
+    </div>
+  `;
 }
 
 async function setBypass(enabled) {
