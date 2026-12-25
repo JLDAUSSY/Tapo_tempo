@@ -325,7 +325,11 @@ function renderStepChart(rows, initialRow, cutoff, nowMs) {
     });
   });
 
-  if (points.length) {
+  if (!points.length && appState?.config?.last_known_plug_state !== null && appState?.config?.last_known_plug_state !== undefined) {
+    const val = appState.config.last_known_plug_state ? 1 : 0;
+    points.push({ x: cutoff, y: val, tempo: "", action: "État connu" });
+    points.push({ x: nowMs, y: val, tempo: "", action: "Maintenant" });
+  } else if (points.length) {
     const last = points[points.length - 1];
     points.push({
       x: nowMs,
@@ -404,7 +408,7 @@ function renderStepChart(rows, initialRow, cutoff, nowMs) {
           grid: { color: "#1e293b" },
         },
         y: {
-          min: -0.1,
+          min: -0.15,
           max: 1.2,
           ticks: {
             stepSize: 1,
@@ -421,17 +425,22 @@ function renderStepChart(rows, initialRow, cutoff, nowMs) {
 
 function renderGanttChart(rows) {
   const container = document.getElementById("chart-gantt-view");
-  if (!rows.length) {
-    container.innerHTML = `<div class="text-center py-6 text-slate-500 text-xs">Aucune donnée enregistrée sur les ${chartDays} derniers jours.</div>`;
-    return;
+
+  // Générer tous les jours calendaires de la fenêtre (y compris les jours sans allumage)
+  const byDay = {};
+  const today = new Date();
+  const numDays = Math.max(1, chartDays);
+  for (let offset = numDays - 1; offset >= 0; offset--) {
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - offset);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    byDay[key] = { tempo: null, hoursOn: 0, anyOn: false };
   }
 
-  // Regrouper par jour (YYYY-MM-DD) et calculer les heures ON approximatives
-  const byDay = {};
   for (let i = 0; i < rows.length; i++) {
     const cur = rows[i];
     const t0 = new Date(cur.recorded_at).getTime();
-    const dayKey = cur.recorded_at.slice(0, 10);
+    const dLocal = new Date(t0);
+    const dayKey = `${dLocal.getFullYear()}-${String(dLocal.getMonth() + 1).padStart(2, "0")}-${String(dLocal.getDate()).padStart(2, "0")}`;
     if (!byDay[dayKey]) byDay[dayKey] = { tempo: cur.tempo_color, hoursOn: 0, anyOn: false };
     if (cur.tempo_color) byDay[dayKey].tempo = cur.tempo_color;
     if (cur.plug_on) {
