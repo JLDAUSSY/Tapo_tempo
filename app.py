@@ -5,6 +5,7 @@ Application FastAPI principale servant l'API REST, les tâches d'arrière-plan
 
 import os
 import secrets
+from datetime import datetime
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Body, Request
 from fastapi.staticfiles import StaticFiles
@@ -89,12 +90,29 @@ async def get_status():
     safe_cfg["oauth_configured"] = bool(
         manager.config.get("smartthings_client_id") and manager.config.get("smartthings_client_secret")
     )
+    logs = manager.get_logs()[:40]
+    if not logs:
+        hist = await manager.get_history(limit=40)
+        for h in hist:
+            ts_raw = h.get("recorded_at", "")
+            try:
+                dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).astimezone(PARIS_TZ)
+                ts_str = dt.strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                ts_str = ts_raw[:19].replace("T", " ")
+            state_lbl = "ALLUMÉE" if h.get("plug_on") else "ÉTEINTE"
+            logs.append({
+                "timestamp": ts_str,
+                "level": "INFO",
+                "message": f"{h.get('action_taken', '')} → {state_lbl} ({h.get('tempo_color', '')} · {h.get('details', '')})",
+            })
+
     return {
         "paris_time": now_paris().strftime("%Y-%m-%d %H:%M:%S"),
         "config": safe_cfg,
         "decision": decision,
         "devices_cache": manager.devices_cache,
-        "logs": manager.get_logs()[:40],
+        "logs": logs,
         "supabase_enabled": manager.supabase.enabled,
     }
 

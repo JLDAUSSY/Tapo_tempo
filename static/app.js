@@ -281,19 +281,24 @@ function switchChartTab(tab) {
 }
 
 function renderCharts() {
-  const cutoff = Date.now() - chartDays * 86400 * 1000;
-  const rows = [...historyCache]
-    .filter((r) => r.recorded_at && new Date(r.recorded_at).getTime() >= cutoff && r.plug_on !== null && r.plug_on !== undefined)
+  const nowMs = Date.now();
+  const cutoff = nowMs - chartDays * 86400 * 1000;
+  const allSorted = [...historyCache]
+    .filter((r) => r.recorded_at && r.plug_on !== null && r.plug_on !== undefined)
     .sort((a, b) => new Date(a.recorded_at) - new Date(b.recorded_at));
 
+  const rows = allSorted.filter((r) => new Date(r.recorded_at).getTime() >= cutoff);
+  const beforeRows = allSorted.filter((r) => new Date(r.recorded_at).getTime() < cutoff);
+  const initialRow = beforeRows.length ? beforeRows[beforeRows.length - 1] : null;
+
   if (activeChartTab === "step") {
-    renderStepChart(rows);
+    renderStepChart(rows, initialRow, cutoff, nowMs);
   } else {
     renderGanttChart(rows);
   }
 }
 
-function renderStepChart(rows) {
+function renderStepChart(rows, initialRow, cutoff, nowMs) {
   const canvas = document.getElementById("on-chart-canvas");
   if (!canvas || typeof Chart === "undefined") return;
   if (onChartInstance) {
@@ -301,42 +306,57 @@ function renderStepChart(rows) {
     onChartInstance = null;
   }
 
-  const points = rows.map((r) => ({
-    x: new Date(r.recorded_at).toLocaleString("fr-FR", {
-      day: "2-digit",
-      month: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    }),
-    y: r.plug_on ? 1 : 0,
-    tempo: r.tempo_color || "",
-    action: r.action_taken || "",
-  }));
+  const points = [];
+  if (initialRow) {
+    points.push({
+      x: cutoff,
+      y: initialRow.plug_on ? 1 : 0,
+      tempo: initialRow.tempo_color || "",
+      action: "État initial",
+    });
+  }
+
+  rows.forEach((r) => {
+    points.push({
+      x: new Date(r.recorded_at).getTime(),
+      y: r.plug_on ? 1 : 0,
+      tempo: r.tempo_color || "",
+      action: r.action_taken || "",
+    });
+  });
 
   if (points.length) {
     const last = points[points.length - 1];
     points.push({
-      x: "Maintenant",
+      x: nowMs,
       y: last.y,
       tempo: last.tempo,
-      action: "État actuel",
+      action: "Maintenant",
     });
   }
+
+  const stepSizeMs =
+    chartDays === 1
+      ? 4 * 3600 * 1000
+      : chartDays <= 7
+      ? 24 * 3600 * 1000
+      : chartDays <= 15
+      ? 2 * 24 * 3600 * 1000
+      : 5 * 24 * 3600 * 1000;
 
   onChartInstance = new Chart(canvas, {
     type: "line",
     data: {
-      labels: points.map((p) => p.x),
       datasets: [
         {
           label: "Prise (1 = ON, 0 = OFF)",
-          data: points.map((p) => p.y),
+          data: points,
           stepped: "after",
           borderColor: "#10b981",
           backgroundColor: "rgba(16, 185, 129, 0.2)",
           fill: true,
           borderWidth: 2,
-          pointRadius: 3,
+          pointRadius: points.map((p, idx) => (idx === 0 && initialRow ? 0 : 2.5)),
           pointBackgroundColor: points.map((p) => (p.y === 1 ? "#10b981" : "#64748b")),
         },
       ],
@@ -348,6 +368,15 @@ function renderStepChart(rows) {
         legend: { labels: { color: "#cbd5e1", font: { size: 10 } } },
         tooltip: {
           callbacks: {
+            title: (items) => {
+              if (!items.length) return "";
+              return new Date(items[0].parsed.x).toLocaleString("fr-FR", {
+                day: "2-digit",
+                month: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit",
+              });
+            },
             label: (ctx) => {
               const pt = points[ctx.dataIndex];
               return `${pt.y === 1 ? "⚡ ON" : "⭘ OFF"} (${pt.tempo || "Tempo ?"} · ${pt.action})`;
@@ -356,7 +385,24 @@ function renderStepChart(rows) {
         },
       },
       scales: {
-        x: { ticks: { color: "#94a3b8", font: { size: 9 }, maxRotation: 35 }, grid: { color: "#1e293b" } },
+        x: {
+          type: "linear",
+          min: cutoff,
+          max: nowMs,
+          ticks: {
+            stepSize: stepSizeMs,
+            color: "#94a3b8",
+            font: { size: 9 },
+            maxRotation: 35,
+            callback: (val) => {
+              const d = new Date(val);
+              return chartDays === 1
+                ? d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })
+                : d.toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" });
+            },
+          },
+          grid: { color: "#1e293b" },
+        },
         y: {
           min: -0.1,
           max: 1.2,
