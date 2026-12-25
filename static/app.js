@@ -307,22 +307,35 @@ function renderStepChart(rows, initialRow, cutoff, nowMs) {
   }
 
   const points = [];
+  let prevY = 0;
   if (initialRow) {
+    prevY = initialRow.plug_on ? 1 : 0;
     points.push({
       x: cutoff,
-      y: initialRow.plug_on ? 1 : 0,
+      y: prevY,
       tempo: initialRow.tempo_color || "",
       action: "État initial",
     });
   }
 
   rows.forEach((r) => {
+    const t = new Date(r.recorded_at).getTime();
+    const curY = r.plug_on ? 1 : 0;
+    if (points.length) {
+      points.push({
+        x: t,
+        y: prevY,
+        tempo: r.tempo_color || "",
+        action: r.action_taken || "",
+      });
+    }
     points.push({
-      x: new Date(r.recorded_at).getTime(),
-      y: r.plug_on ? 1 : 0,
+      x: t,
+      y: curY,
       tempo: r.tempo_color || "",
       action: r.action_taken || "",
     });
+    prevY = curY;
   });
 
   if (!points.length && appState?.config?.last_known_plug_state !== null && appState?.config?.last_known_plug_state !== undefined) {
@@ -355,13 +368,13 @@ function renderStepChart(rows, initialRow, cutoff, nowMs) {
         {
           label: "Prise (1 = ON, 0 = OFF)",
           data: points,
-          stepped: "after",
+          stepped: false,
           borderColor: "#10b981",
-          backgroundColor: "rgba(16, 185, 129, 0.2)",
-          fill: true,
-          borderWidth: 2,
-          pointRadius: points.map((p, idx) => (idx === 0 && initialRow ? 0 : 2.5)),
-          pointBackgroundColor: points.map((p) => (p.y === 1 ? "#10b981" : "#64748b")),
+          backgroundColor: "rgba(16, 185, 129, 0.35)",
+          fill: "origin",
+          borderWidth: 1.5,
+          pointRadius: 0,
+          pointHoverRadius: 4,
         },
       ],
     },
